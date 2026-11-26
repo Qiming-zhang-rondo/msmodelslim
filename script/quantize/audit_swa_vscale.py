@@ -54,8 +54,8 @@ def expand_layer_types(cfg):
     return out
 
 
-def e8m0_bytes_from_amax(amax: np.ndarray) -> np.ndarray:
-    """Independent frexp reference for floor(log2(amax))-8, clamped at -127.
+def e8m0_bytes_from_amax(amax: np.ndarray, dtype="torch.bfloat16") -> np.ndarray:
+    """Independent NumPy reference including the observer dtype's rounding.
 
     MXFP8 E4M3 has emax=8. The repository substitutes FP32 min-normal
     for zero before calculating the shared exponent; its exported zero byte is 0.
@@ -64,8 +64,16 @@ def e8m0_bytes_from_amax(amax: np.ndarray) -> np.ndarray:
     if not np.all(np.isfinite(a)) or np.any(a < 0):
         fail("invalid amax in observer evidence")
     adjusted = np.where(a == 0, np.float32(2.0 ** -126), a)
-    _, exponents = np.frexp(adjusted)
-    return np.maximum(exponents.astype(np.int64) - 1 - 8, -127) + 127
+    logarithms = np.log2(adjusted).astype(np.float32)
+    if dtype == "torch.bfloat16":
+        # PyTorch log2 returns BF16 for BF16 input. Reproduce round-to-nearest,
+        # ties-to-even through IEEE bits independently of torch/quantizer code.
+        bits = logarithms.view(np.uint32)
+        logarithms = ((bits + np.uint32(0x7fff) + ((bits >> 16) & 1))
+                      & np.uint32(0xffff0000)).view(np.float32)
+    else:
+        assert dtype == "torch.float32", dtype
+    return np.maximum(np.floor(logarithms).astype(np.int64) - 8, -127) + 127
 
 
 def load_external_scales(pkg):
@@ -196,7 +204,7 @@ def main():
         if np.any(byte == 255):
             failures.append(f"{key}: E8M0 NaN encoding 255")
         pred_from_exp = np.trunc(se + 127.0).astype(np.int64)
-        pred_from_amax = e8m0_bytes_from_amax(amax)
+        pred_from_amax = e8m0_bytes_from_amax(amax, rec.get("observer_dtype", "torch.bfloat16"))
         exp_delta = int(np.max(np.abs(byte - pred_from_exp)))
         amax_delta_byte = int(np.max(np.abs(byte - pred_from_amax)))
         if exp_delta != 0:

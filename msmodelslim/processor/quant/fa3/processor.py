@@ -350,6 +350,7 @@ class FA3QuantProcessor(AutoSessionProcessor):
                 input_scale = input_scale.detach().to(torch.float32).cpu()
             _vscale_audit_write({
                 "name": name,
+                "observer_dtype": str(min_v.dtype),
                 "observer_rows": int(getattr(submodule, "_audit_rows", -1)),
                 "observer_calls": int(getattr(submodule, "_audit_calls", -1)),
                 "min": min_v.detach().to(torch.float32).cpu().tolist(),
