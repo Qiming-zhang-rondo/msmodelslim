@@ -21,6 +21,9 @@ See the Mulan PSL v2 for more details.
 
 from typing import Optional, Literal, List, Union, Annotated
 
+import json
+import os
+
 import torch
 import torch.distributed as dist
 from pydantic import BaseModel, Field, ConfigDict, model_validator, AfterValidator
@@ -42,6 +45,22 @@ from msmodelslim.utils.validation.pydantic import validate_str_length
 from .interface import FA3QuantAdapterInterface, FA3QuantPlaceHolder
 
 FA3_BRANCHES = ("fa_q", "fa_k", "fa_v")
+
+
+def _vscale_audit_write(record: dict) -> None:
+    """可选审计：IQUEST_VSCALE_AUDIT 指向 JSONL 时，记录 V per-channel 标定数据。
+
+    只记录统计量/量化参数本身，不改任何计算路径。用于离线核对
+    observer min/max -> calculate_qparam shared_exp -> 导出 E8M0 字节 的链路。
+    """
+    path = os.environ.get("IQUEST_VSCALE_AUDIT")
+    if not path:
+        return
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 class FA3AttentionDetails(BaseModel):
@@ -133,6 +152,9 @@ class _FA3PerChannelObserver(nn.Module):
         self._observer = MsMinMaxObserver(minmax_config)
         self._dist_helper = None
         self._name = name
+        # 审计计数：forward 收到的样本行数（B*S），用于证明 observer 真被调用。
+        self._audit_rows = 0
+        self._audit_calls = 0
 
     @property
     def min_val(self) -> Optional[torch.Tensor]:
@@ -151,6 +173,8 @@ class _FA3PerChannelObserver(nn.Module):
         samples = x_t.reshape(-1, x_t.shape[-1] * x_t.shape[-2])
         sync = self._dist_helper is not None and self._dist_helper.is_shared(self._name)
         self._observer.update(samples, sync=sync)
+        self._audit_rows += int(samples.shape[0])
+        self._audit_calls += 1
         return x
 
     def set_dist_helper(self, dist_helper: DistHelper):
@@ -317,6 +341,23 @@ class FA3QuantProcessor(AutoSessionProcessor):
             symmetric=fa_config.symmetric,
         )
         fa_quantizer = qir.AutoFakeQuantActivation.create(q_param)
+        if os.environ.get("IQUEST_VSCALE_AUDIT"):
+            shared_exp = q_param.ext.get("scale")
+            if isinstance(shared_exp, torch.Tensor):
+                shared_exp = shared_exp.detach().to(torch.float32).cpu()
+            input_scale = getattr(fa_quantizer, "input_scale", None)
+            if isinstance(input_scale, torch.Tensor):
+                input_scale = input_scale.detach().to(torch.float32).cpu()
+            _vscale_audit_write({
+                "name": name,
+                "observer_rows": int(getattr(submodule, "_audit_rows", -1)),
+                "observer_calls": int(getattr(submodule, "_audit_calls", -1)),
+                "min": min_v.detach().to(torch.float32).cpu().tolist(),
+                "max": max_v.detach().to(torch.float32).cpu().tolist(),
+                "amax": amax.detach().to(torch.float32).cpu().tolist(),
+                "shared_exp": shared_exp.tolist() if isinstance(shared_exp, torch.Tensor) else None,
+                "input_scale": input_scale.tolist() if isinstance(input_scale, torch.Tensor) else None,
+            })
         self.model.set_submodule(name, fa_quantizer)
 
     def _process_per_token(self, fa_config: Union[QConfig, FA3AttentionDetails], name: str):

@@ -1,0 +1,78 @@
+# IQuest-Q1 W8A8C8 (MXFP8) — SWA V-scale 全 88 层标定配方
+#
+# 由 lab_practice/iquest_q1/iquest_q1_w8a8c8_mxfp8.yaml 派生，唯一差别：
+#   fa3_quant.include 从 25 个 full-attention 层扩展到全部 88 层 attention
+#   (25 Full + 63 SWA)。Q/K 仍为 dynamic per-block，V 为 static per-channel
+#   MXFP8 minmax，scale 为 E8M0 uint8；linear 配方与回退规则保持原样。
+#
+# 目的：让 63 个 SWA 层也用真实标定得到的 per-channel V scale，而不是运行时
+# 中性常数 127。K 中心化仍只对 25 个 Full 层执行（与仓库生产语义一致）。
+apiversion: modelslim_v1
+
+metadata:
+  config_id: iquest_q1_w8a8c8_swa_vscale
+  score: 90
+  verified_model_types:
+    - IQuest-Q1
+  label:
+    w_bit: 8
+    a_bit: 8
+    is_sparse: False
+    kv_cache: True
+
+default_w8a8_dynamic: &mxfp8_w8a8
+  act:
+    scope: "per_block"
+    dtype: "mxfp8"
+    symmetric: True
+    method: "minmax"
+  weight:
+    scope: "per_block"
+    dtype: "mxfp8"
+    symmetric: True
+    method: "minmax"
+
+spec:
+  process:
+    # 权重/激活：attention + MoE 逐专家 + layer0 稠密 MLP（与原 C8 配方一致）
+    - type: "linear_quant"
+      qconfig: *mxfp8_w8a8
+      include:
+        - "*self_attn*"
+        - "*mlp.experts*"
+        - "model.layers.0.mlp.gate_proj"
+        - "model.layers.0.mlp.up_proj"
+        - "model.layers.0.mlp.down_proj"
+      exclude:
+        - "*sink*"
+
+    # KV cache C8：Q/K 动态 per-block，V 静态 per-channel（E8M0）。
+    # 全部 88 层 attention 进入本处理器：SWA 也走真实 V 统计。
+    - type: "fa3_quant"
+      details:
+        fa_q:
+          dtype: "mxfp8"
+          scope: "per_block"
+          symmetric: True
+          method: "minmax"
+        fa_k:
+          dtype: "mxfp8"
+          scope: "per_block"
+          symmetric: True
+          method: "minmax"
+        fa_v:
+          dtype: "mxfp8"
+          scope: "per_channel"
+          symmetric: True
+          method: "minmax"
+
+      include:
+        - "model.layers.*.self_attn"
+      exclude:
+        - "*sink*"
+
+  dataset: qwen3_cot_w4a4.json
+
+  save:
+    - type: "ascendv1_saver"
+      part_file_size: 4
