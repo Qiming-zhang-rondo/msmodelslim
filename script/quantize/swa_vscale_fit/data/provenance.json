@@ -1,0 +1,134 @@
+{
+  "seed": 20261127,
+  "cot_sha256": "91ed6009558f86319c25b03f0821a4ea528324e6527e8a45e5b61e48426d54ab",
+  "hf_configuration": "default",
+  "hf_split": "train",
+  "page_requests": [
+    [
+      "allenai/IF_multi_constraints_upto5",
+      523,
+      12
+    ],
+    [
+      "allenai/IF_multi_constraints_upto5",
+      6538,
+      12
+    ],
+    [
+      "allenai/IF_multi_constraints_upto5",
+      17710,
+      12
+    ],
+    [
+      "allenai/IF_multi_constraints_upto5",
+      39114,
+      12
+    ],
+    [
+      "allenai/IF_multi_constraints_upto5",
+      50832,
+      12
+    ],
+    [
+      "allenai/IF_multi_constraints_upto5",
+      73180,
+      12
+    ],
+    [
+      "allenai/IF_multi_constraints_upto5",
+      89234,
+      12
+    ],
+    [
+      "zai-org/LongAlign-10k",
+      30,
+      7
+    ],
+    [
+      "zai-org/LongAlign-10k",
+      200,
+      7
+    ],
+    [
+      "zai-org/LongAlign-10k",
+      913,
+      7
+    ],
+    [
+      "zai-org/LongAlign-10k",
+      1634,
+      7
+    ],
+    [
+      "zai-org/LongAlign-10k",
+      2928,
+      7
+    ],
+    [
+      "zai-org/LongAlign-10k",
+      4313,
+      7
+    ],
+    [
+      "zai-org/LongAlign-10k",
+      5588,
+      7
+    ],
+    [
+      "zai-org/LongAlign-10k",
+      6744,
+      7
+    ],
+    [
+      "zai-org/LongAlign-10k",
+      7652,
+      7
+    ],
+    [
+      "zai-org/LongAlign-10k",
+      9066,
+      7
+    ],
+    [
+      "allenai/tulu-3-sft-personas-math",
+      245,
+      7
+    ],
+    [
+      "allenai/tulu-3-sft-personas-math",
+      3372,
+      7
+    ],
+    [
+      "allenai/tulu-3-sft-personas-math",
+      8651,
+      7
+    ],
+    [
+      "allenai/tulu-3-sft-personas-math",
+      13131,
+      7
+    ]
+  ],
+  "splits": {
+    "fit": {
+      "groups": {
+        "instruction": 32,
+        "long": 16,
+        "math": 8,
+        "code": 8
+      },
+      "sha256": "8cc6d15982361642a1fbf82e0a43c05c353559277e0f991fb6f524e5606c1cab",
+      "rows": 64
+    },
+    "holdout": {
+      "groups": {
+        "math": 4,
+        "instruction": 8,
+        "long": 4
+      },
+      "sha256": "23582386b2281c8d756b5f78bca3ad9bc69936ff88ffd5766786e72d7e67024a",
+      "rows": 16
+    }
+  }
+}
