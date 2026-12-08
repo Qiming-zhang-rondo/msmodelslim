@@ -45,10 +45,11 @@ from collections import defaultdict
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Generator, List, Literal, Optional, Tuple
 from unittest.mock import patch
 
 import torch
+from pydantic import BaseModel, ConfigDict, Field
 from safetensors import safe_open
 from torch import nn
 from tqdm import tqdm
@@ -86,6 +87,31 @@ from .iquest_q1_model import (
 MAX_CALIB_SEQ_LEN = int(os.environ.get("IQUEST_CALIB_SEQ_LEN", "4096"))
 
 
+class IQuestQ1AdapterConfig(BaseModel):
+    """IQuest calibration options under `spec.model_adapter` in a quantization recipe."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    qfa_p_mode: Literal["eager", "exact_max"] = Field(
+        default="eager", description="标定注意力概率使用的计算路径。"
+    )
+    qfa_full_p_scale: Literal[1, 448] = Field(
+        default=1, description="exact_max 路径的全注意力 P 缩放系数；滑窗层固定使用 448。"
+    )
+    qfa_qk_rotation: Literal["none", "hadamard"] = Field(
+        default="none", description="标定时 Q/K 的在线旋转，需与 vLLM-Ascend 的 c8_qk_rotation 一致。"
+    )
+    qfa_full_qk_scale_alg: Optional[Literal[1]] = Field(
+        default=None, description="Full attention 的动态 MXFP8 Q/K 使用昇腾 scale_alg=1；省略时沿用原配方。"
+    )
+    qfa_swa_qk_scale_alg: Optional[Literal[1]] = Field(
+        default=None, description="SWA 的动态 MXFP8 Q/K 使用昇腾 scale_alg=1；省略时沿用原配方。"
+    )
+    swa_v_scale_fit: bool = Field(
+        default=False, strict=True, description="用标定前向中 SWA 的 V 重构误差选择静态逐通道 E8M0 尺度。"
+    )
+
+
 @contextmanager
 def default_dtype(dtype):
     """临时改 torch 默认 dtype（建模块用），退出时还原。"""
@@ -108,6 +134,7 @@ class IQuestQ1ModelAdapter(
     def __init__(self, model_type: str, model_path: Path, trust_remote_code: bool = False):
         super().__init__(model_type, model_path, trust_remote_code)
         self._expert_fuser = ExpertFuser(self.config.num_experts)
+        self._adapter_config = IQuestQ1AdapterConfig()
         types = layer_types(self.config)
         get_logger().info(
             "IQuest-Q1: %d layers (%d full / %d sliding, window=%s), %d experts top-%d",
@@ -118,6 +145,28 @@ class IQuestQ1ModelAdapter(
             self.config.num_experts,
             self.config.num_experts_per_tok,
         )
+
+    def apply_adapter_config(self, config: IQuestQ1AdapterConfig) -> None:
+        if config.qfa_qk_rotation == "hadamard" and self.config.head_dim != 128:
+            raise ValueError("IQuest C8 Q/K Hadamard requires head_dim=128, matching vLLM-Ascend")
+        self._adapter_config = config
+
+    def _configure_attention(self, attention: IQuestQ1Attention) -> None:
+        attention.qfa_qk_rotation = self._adapter_config.qfa_qk_rotation
+        if self._adapter_config.qfa_p_mode == "exact_max":
+            attention.qfa_p_scale = (
+                448 if attention.sliding_window is not None else self._adapter_config.qfa_full_p_scale
+            )
+        else:
+            attention.qfa_p_scale = None
+
+    def _configure_layer(self, layer: IQuestQ1DecoderLayer) -> None:
+        self._configure_attention(layer.self_attn)
+        if isinstance(layer.mlp, IQuestQ1MoE):
+            options = self._adapter_config
+            layer.mlp.use_expert_modules_for_calibration = (
+                options.swa_v_scale_fit or options.qfa_full_qk_scale_alg == 1 or options.qfa_swa_qk_scale_alg == 1
+            )
 
     # ===== ModelInfoInterface =====
 
@@ -215,6 +264,7 @@ class IQuestQ1ModelAdapter(
         with torch.device("cpu"), default_dtype(torch.bfloat16):
             with patch.object(nn.Linear, "reset_parameters", lambda _self: None):
                 layer = IQuestQ1DecoderLayer(self.config, idx)
+        self._configure_layer(layer)
 
         state_dict, fused = self._layer_state_dict(idx)
         layer.load_state_dict(state_dict, strict=True)
@@ -288,6 +338,7 @@ class IQuestQ1ModelAdapter(
         finally:
             self.config.num_hidden_layers = origin
 
+        self._configure_layer(model.layers[0])
         state_dict = get_state_dict(self.model_path, model)
         missing = set(dict(model.named_parameters())) - set(state_dict)
         if missing:
@@ -364,9 +415,22 @@ class IQuestQ1ModelAdapter(
             if not should_inject(full_name) or hasattr(module, "fa_q"):
                 continue
             prefix = f"{name}." if name else ""
-            root_module.set_submodule(f"{prefix}fa_q", FA3QuantPlaceHolder(ratio=1.0))
-            root_module.set_submodule(f"{prefix}fa_k", FA3QuantPlaceHolder(ratio=1.0))
-            root_module.set_submodule(f"{prefix}fa_v", FA3QuantPlaceHolder(ratio=1.0))
+            qk_scale_alg = (self._adapter_config.qfa_full_qk_scale_alg if module.sliding_window is None
+                            else self._adapter_config.qfa_swa_qk_scale_alg)
+            for branch in ("fa_q", "fa_k"):
+                placeholder = FA3QuantPlaceHolder(ratio=1.0)
+                placeholder.iquest_qk_scale_alg = qk_scale_alg
+                root_module.set_submodule(f"{prefix}{branch}", placeholder)
+            fa_v = FA3QuantPlaceHolder(ratio=1.0)
+            fa_v.iquest_fit_v_scale = self._adapter_config.swa_v_scale_fit and module.sliding_window is not None
+            # All included layers propagate the finalized C8 path, including Full
+            # layers whose static V uses only minmax.
+            fa_v.iquest_collect_v_only = isinstance(root_module, IQuestQ1DecoderLayer) and (
+                self._adapter_config.swa_v_scale_fit
+                or self._adapter_config.qfa_full_qk_scale_alg is not None
+                or self._adapter_config.qfa_swa_qk_scale_alg is not None
+            )
+            root_module.set_submodule(f"{prefix}fa_v", fa_v)
             get_logger().info("Injected FA3 placeholders into %s", full_name)
 
     # ===== AscendV1SaveTransformInterface =====
